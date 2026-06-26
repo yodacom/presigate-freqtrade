@@ -69,14 +69,22 @@ class FakeStrategy(PresigateMixin):
         self._pending_gate_decisions = {}
 
 
-def run_harness(mode: str, force_hold_pct: float, count: int):
+def run_harness(mode: str, force_hold_pct: float, count: int, api_key: str | None = None):
     shadow_mode = (mode == "shadow")
     strategy = FakeStrategy(shadow_mode=shadow_mode, force_hold_pct=force_hold_pct)
 
+    # Inject API key into the client the mixin will create.
+    # The mixin lazily creates _presigate_client on first call; we pre-create
+    # it here so the key is in place before confirm_trade_entry() runs.
+    if api_key:
+        from presigate_client import PresigateClient
+        strategy._presigate_client = PresigateClient(api_key=api_key)
+
     mode_label = "SHADOW" if shadow_mode else "ACTIVE"
+    key_label = f"key=...{api_key[-8:]}" if api_key else "key=none (unattributed)"
     print(f"\n{'='*60}")
     print(f"Presigate Freqtrade Harness — mode={mode_label} | calls={count} | force_hold={force_hold_pct:.0%}")
-    print(f"Gate URL: https://presigate.com/api/gate")
+    print(f"Gate URL: https://presigate.com/api/gate | {key_label}")
     print(f"{'='*60}\n")
 
     results = []
@@ -135,6 +143,13 @@ if __name__ == "__main__":
                         help="Fraction of entries to force-block (0.0–1.0) to demo block path (default: 0.0)")
     parser.add_argument("--count", type=int, default=5,
                         help="Number of entry signals to simulate (default: 5)")
+    parser.add_argument("--api-key", default=None,
+                        help="Presigate portal API key (psg_live_...). Attributes calls to your account "
+                             "so you can see your usage count in the Developer Portal. "
+                             "Also reads from PRESIGATE_API_KEY env var. Key is optional.")
     args = parser.parse_args()
 
-    run_harness(mode=args.mode, force_hold_pct=args.force_hold, count=args.count)
+    # Resolve API key: CLI flag takes precedence over env var
+    api_key = args.api_key or os.environ.get("PRESIGATE_API_KEY") or None
+
+    run_harness(mode=args.mode, force_hold_pct=args.force_hold, count=args.count, api_key=api_key)

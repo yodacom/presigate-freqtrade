@@ -68,12 +68,20 @@ class PresigateClient:
 
     Thread-safe (uses a requests.Session but only for connection pooling;
     no shared mutable state).
+
+    Pass api_key to attribute gate calls to your portal account and see
+    your usage count climb in the Developer Portal.  The key is optional —
+    leaving it out sends calls as 'direct' (unauthenticated), which is the
+    same behaviour as before this flag was added.
     """
 
-    def __init__(self, timeout_s: float = DEFAULT_TIMEOUT_S) -> None:
+    def __init__(self, timeout_s: float = DEFAULT_TIMEOUT_S, api_key: str | None = None) -> None:
         self.timeout_s = timeout_s
         self._session = requests.Session()
-        self._session.headers.update({"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        self._session.headers.update(headers)
 
     def check(
         self,
