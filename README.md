@@ -126,6 +126,7 @@ The bot starts in shadow mode. Gate verdicts appear in the Freqtrade log on ever
 | `pilot_config.json` | Freqtrade dry-run config. Starts in shadow mode, no exchange credentials required. |
 | `run_gate_harness.py` | Standalone runner. Exercises `confirm_trade_entry()` without a full Freqtrade loop. |
 | `test_smoke.py` | 8-test smoke suite: live gate call, error handling, shadow/active logic, fail-open. |
+| `examples/freqai_presigate_example.py` | FreqAI strategy example with Presigate as a hard gate alongside an ML model. |
 
 ---
 
@@ -153,6 +154,22 @@ All options go under `"presigate"` in your Freqtrade `config.json`:
 | `ESCALATE` | Conditions degraded — halt and alert | Trade allowed, WOULD-HAVE-BLOCKED logged | Trade blocked, warning logged |
 
 On gate error (network, timeout, non-200 response): `fail_open=true` allows the trade; `fail_open=false` blocks it.
+
+---
+
+## The 5 Primitives
+
+The gate evaluates five independent signal layers server-side. The verdict is derived from their combined state. In lean mode (default), only the verdict, confidence, and reason text are returned. In verbose mode (`"verbose": true`), per-primitive status and rationale are included.
+
+| Primitive | What it signals |
+|---|---|
+| **RXI** — Regime Index | Whether the market is in a trending, ranging, or chaotic regime. Chaotic or undefined regime conditions trigger HOLD. |
+| **MMI** — Market Microstructure Index | Real-time execution quality: spread, order book depth, and estimated slippage for your order size. Thin books or abnormal spreads trigger HOLD. |
+| **CSI** — Composite Sentiment Index | Crowd sentiment and fear/greed positioning. Extreme sentiment (peak fear or peak greed) signals elevated reversal risk. |
+| **TVI** — Trust and Validity Index | Freshness, completeness, and cross-source consistency of the market data feeding the gate. Stale or inconsistent data triggers ESCALATE. |
+| **Timing** | Time-of-day and calendar conditions known to correlate with liquidity gaps or abnormal volatility (e.g. low-liquidity windows). |
+
+None of the internal scoring formulas, weights, or thresholds are exposed through this API. The gate is a black box by design — it returns verdicts, not math.
 
 ---
 
@@ -195,38 +212,163 @@ Outcome reporting is entirely opt-in. Shadow mode works without it. If the endpo
 
 ---
 
-## Gate API contract (summary)
+## FreqAI Integration
+
+The `examples/` directory contains a ready-to-use FreqAI strategy showing how to use Presigate as a hard gate alongside a machine-learning model.
+
+See [`examples/freqai_presigate_example.py`](examples/freqai_presigate_example.py).
+
+The integration uses two complementary patterns:
+
+1. **Hard gate** (`confirm_trade_entry`): The `PresigateMixin` gates every entry regardless of what the ML model predicts. HOLD or ESCALATE blocks the trade. This is the primary integration and requires no changes to your model training pipeline.
+
+2. **Live feature enrichment** (optional): In verbose mode, the gate returns per-primitive status and rationale for each signal layer. These can be cached and fed into future training runs so the model learns which market conditions correlate with profitable signals over time.
+
+Note: Presigate scores cannot be backfilled into historical training data — they are computed from live order books and cannot be reconstructed for past candles. The recommended pattern is to train on standard OHLCV features and apply Presigate as a hard gate at entry time.
+
+---
+
+## Gate API contract
 
 The client sends:
 
-```json
+```
 POST https://presigate.com/api/gate
+Content-Type: application/json
+Authorization: Bearer YOUR_PRESIGATE_API_KEY   (optional during beta)
+```
+
+```json
 { "action": { "side": "buy", "asset": "BTCUSDT", "sizeUsd": 100.0 } }
 ```
 
-Lean response (default / active mode):
+### Lean response (default / active mode)
+
 ```json
-{ "verdict": "ACT", "confidence": 0.80, "reasons": [...], "meta": { "decisionId": "...", "btcMidprice": 59684.55, ... } }
+{
+  "verdict": "ACT",
+  "confidence": 0.80,
+  "reasons": ["All signals acceptable — composite score 0.80 exceeds ACT threshold 0.6"],
+  "action": { "side": "buy", "asset": "BTCUSDT", "sizeUsd": 100.0 },
+  "meta": {
+    "decisionId": "019efb19-9262-7d81-9655-886d900753f6",
+    "btcMidprice": 59684.55,
+    "spreadBps": 0.42,
+    "depthRatio": 8.3,
+    "availableDepthUsd": 4150000,
+    "estimatedImpact": 0.0021,
+    "avoidedSlippageUsd": 0.00,
+    "regimeLabel": "trending",
+    "volatilityZScore": 0.31,
+    "hurstExponent": 0.58,
+    "trendStrength": 0.71,
+    "fearGreedValue": 62,
+    "fearGreedZScore": 0.45,
+    "fearGreedLabel": "Greed",
+    "csiReal": 0.67,
+    "anomalyDetected": false,
+    "fetchedAt": "2026-06-30T14:22:01.000Z"
+  }
+}
 ```
 
-Verbose response (shadow mode — add `"verbose": true`):
+### Verbose response (shadow mode — add `"verbose": true`)
+
+Same shape as lean, with `signals` added between `confidence` and `reasons`:
+
 ```json
 {
   "verdict": "ACT",
   "confidence": 0.80,
   "signals": {
-    "rxi": { "score": 0.78, "status": "green", "rationale": "..." },
-    "mmi": { "score": 0.91, "status": "green", "rationale": "..." },
-    "csi": { "score": 0.62, "status": "yellow", "rationale": "..." },
-    "tvi": { "score": 0.95, "status": "green", "rationale": "..." },
-    "timing": { "blocked": false, "rationale": "..." }
+    "rxi": { "primitive": "RXI", "score": 0.78, "status": "green", "rationale": "Trend regime confirmed — Hurst 0.58, trend strength 0.71" },
+    "mmi": { "primitive": "MMI", "score": 0.91, "status": "green", "rationale": "Spread 0.42bps, depth ratio 8.3x — execution conditions healthy" },
+    "csi": { "primitive": "CSI", "score": 0.67, "status": "yellow", "rationale": "Fear & Greed 62 (Greed) — elevated but within normal range" },
+    "tvi": { "primitive": "TVI", "score": 0.95, "status": "green", "rationale": "All data sources fresh and consistent" },
+    "timing": { "blocked": false, "rationale": "No calendar or time-of-day exclusion active" }
   },
   "reasons": [...],
-  "meta": { "decisionId": "...", "btcMidprice": 59684.55, ... }
+  "action": { "side": "buy", "asset": "BTCUSDT", "sizeUsd": 100.0 },
+  "meta": { "..." : "..." }
 }
 ```
 
-Verbose mode returns per-primitive scores so you can see which component caused a HOLD. The model internals (weights, training data, aggregation logic) are not exposed. Lean mode omits `signals` entirely.
+The mixin automatically uses verbose in shadow mode (so you can see which primitive caused a HOLD) and lean in active mode. The model internals (weights, thresholds, aggregation logic) are not exposed in either mode.
+
+### Meta field reference
+
+| Field | Type | Description |
+|---|---|---|
+| `decisionId` | string (UUIDv7) | Unique ID for this gate call. Save this to link trade outcomes back via `/api/gate/outcome`. |
+| `btcMidprice` | number | BTC/USDT mid-price at time of gate evaluation (USD) |
+| `spreadBps` | number | Current bid-ask spread in basis points |
+| `depthRatio` | number | Order book depth ratio — available liquidity relative to your order size |
+| `availableDepthUsd` | number | Total available liquidity within normal spread range (USD) |
+| `estimatedImpact` | number | Estimated market impact of your order as a fraction of mid-price |
+| `avoidedSlippageUsd` | number | Estimated slippage saved by a HOLD verdict (for post-hoc analysis) |
+| `regimeLabel` | string | Human-readable regime classification (`"trending"`, `"ranging"`, `"chaotic"`, `"undefined"`) |
+| `volatilityZScore` | number | Current volatility relative to recent baseline (z-score) |
+| `hurstExponent` | number | Hurst exponent of recent price series (>0.5 = trending, <0.5 = mean-reverting) |
+| `trendStrength` | number | Directional trend strength, 0–1 |
+| `fearGreedValue` | number | Raw Fear & Greed index value, 0–100 |
+| `fearGreedZScore` | number | Fear & Greed relative to recent baseline (z-score) |
+| `fearGreedLabel` | string | Fear & Greed label (`"Extreme Fear"`, `"Fear"`, `"Neutral"`, `"Greed"`, `"Extreme Greed"`) |
+| `csiReal` | number | Composite sentiment score, 0–1 |
+| `anomalyDetected` | boolean | Whether a cross-source data anomaly was flagged (triggers TVI degradation) |
+| `fetchedAt` | string (ISO 8601) | Timestamp of live data fetch |
+
+### Error responses
+
+| Status | Shape | Cause |
+|---|---|---|
+| 400 | `{ "error": "Invalid JSON in request body" }` | Malformed JSON |
+| 405 | `{ "error": "Use POST /api/gate with { action: { side, asset, sizeUsd } }" }` | Wrong HTTP method |
+| 422 | `{ "error": "<description>" }` | Validation failure (missing field, unsupported asset, size out of range) |
+| 503 | `{ "error": "Live data unavailable: <reason>" }` | Upstream data fetch failed |
+
+For any other response (network error, timeout), implement fail-open or fail-closed depending on your risk tolerance. `presigate_client.py` handles this automatically.
+
+### POST /api/gate/outcome
+
+Report a trade outcome back to the Presigate flywheel after a trade closes. Closes the loop for continuous model improvement. Optional and best-effort — it never blocks a trade.
+
+```
+POST https://presigate.com/api/gate/outcome
+Content-Type: application/json
+Authorization: Bearer YOUR_PRESIGATE_API_KEY   (optional)
+```
+
+```json
+{
+  "decisionId": "019efb19-9262-7d81-9655-886d900753f6",
+  "vendorTag": "freqtrade",
+  "outcome": {
+    "side": "buy",
+    "entryPrice": 59684.55,
+    "exitPrice": 60200.00,
+    "exitReason": "roi",
+    "mode": "dry_run"
+  }
+}
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `decisionId` | string (UUID) | Yes | The `decisionId` from the original gate response |
+| `vendorTag` | string | Yes | Adapter selector. One of: `freqtrade`, `hummingbot`, `venice_x402`, `3commas`, `direct` |
+| `outcome` | object | Yes | Vendor-specific outcome payload. For Freqtrade: `side`, `entryPrice`, `exitPrice`, `exitReason`. |
+
+Response 200 — recorded:
+```json
+{ "recorded": true, "decisionId": "019efb19-9262-7d81-9655-886d900753f6" }
+```
+
+Response 200 — not recorded (non-fatal; no retry needed):
+```json
+{ "recorded": false, "reason": "decision_id not found" }
+```
+
+The server always returns 200 for outcome calls (even on soft failure) to prevent retry storms from callers.
 
 ---
 

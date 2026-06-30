@@ -1,10 +1,33 @@
+# Secrets and credentials — NEVER commit these
+.env
+.env.*
+*.env
+*.key
+secrets.*
+
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
 *.pyo
-.venv/
+*.pyd
+.Python
 venv/
 ft_venv/
-.env
-*.sqlite
-*.log
+env/
+.venv/
+
+# Freqtrade runtime artifacts — local only, not for sharing
 user_data/
+*.log
+*.sqlite
+*.sqlite3
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+
+# Editor artifacts
+.idea/
+.vscode/
+*.swp
+*.swo
